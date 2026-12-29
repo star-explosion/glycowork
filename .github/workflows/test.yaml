@@ -1,7 +1,7 @@
-name: Check cold motif list extraction and peak RSS on two glycomics datasets and SugarBase
+name: Measure process VmHWM and cold motif list calls on glycomics datasets and SugarBase
 on:
   push:
-    branches: ['verify/motif-peak-bea60ea']
+    branches: ['verify/motif-vmhwm-bea60ea']
 permissions:
   contents: read
 jobs:
@@ -70,12 +70,15 @@ jobs:
           spec.loader.exec_module(orig)
           seq=json.load(sys.stdin)
           run=[orig,annotate][int(sys.argv[1])].get_k_saccharides
-          before=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          def vmhwm():
+              return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])
+          inherited=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          before=vmhwm()
           start=time.perf_counter_ns()
           out=run(seq,size=2,just_motifs=True,up_to=True)
           dt=(time.perf_counter_ns()-start)/1e6
-          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-          print(json.dumps([before/1024,peak/1024,dt,out]))
+          peak=vmhwm()
+          print(json.dumps([before/1024,peak/1024,dt,out,inherited/1024]))
           """
           xs=loader.df_glycan.glycan.tolist()
           data={}
@@ -96,8 +99,10 @@ jobs:
               for i in range(7):
                   for k in (i%2,1-i%2):
                       raw=subprocess.check_output([sys.executable,'-c',worker,str(k)],input=json.dumps(seq),text=True,timeout=100)
-                      pre,peak,dt,out=json.loads(raw.splitlines()[-1])
+                      pre,peak,dt,out,oldpeak=json.loads(raw.splitlines()[-1])
                       assert out==want,(key,k,i)
+                      assert peak>=pre>0
+                      if i==0:print('CONTROL',key,k,'rusage at start',oldpeak,'VmHWM pre/post',pre,peak)
                       if i:
                           before[k].append(pre)
                           peaks[k].append(peak)
