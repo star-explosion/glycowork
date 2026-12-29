@@ -5201,6 +5201,12 @@ def test_get_k_saccharides():
     result = get_k_saccharides(glycans, size=2, up_to=True)
     assert isinstance(result, pd.DataFrame)
     assert len(result.columns) > 0
+    # Motif lists follow the count columns, including repeated glycans and rows with no disaccharides
+    batch = ["Gal(b1-4)[Fuc(a1-3)]GlcNAc", "Gal", "Gal(b1-4)[Fuc(a1-3)]GlcNAc"]
+    for up_to in (False, True):
+        counts = get_k_saccharides(batch, up_to = up_to)
+        expected = [[label for label, count in row.items() if count > 0] for _, row in counts.iterrows()]
+        assert get_k_saccharides(batch, up_to = up_to, just_motifs = True) == expected
         # Simple glycan
     result = get_k_saccharides(["Gal(b1-4)Gal(b1-4)GlcNAc"], just_motifs=True)[0]
     assert "Gal(b1-4)GlcNAc" in result

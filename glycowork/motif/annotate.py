@@ -976,9 +976,11 @@ def get_k_saccharides(
                 col[gi] += c
     df_counts = pd.DataFrame(counts_dict)
     if up_to:
-        combined_df = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)
-        return combined_df.apply(lambda x: list(combined_df.columns[x > 0]), axis = 1).tolist() if just_motifs else combined_df
-    return df_counts.apply(lambda x: list(df_counts.columns[x > 0]), axis = 1).tolist() if just_motifs else df_counts.fillna(0).astype(int)
+        df_counts = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)
+    if just_motifs:
+        labels = df_counts.columns.to_numpy()
+        return [labels[row > 0].tolist() for row in df_counts.to_numpy()]
+    return df_counts if up_to else df_counts.fillna(0).astype(int)
 
 
 def get_terminal_structures(
