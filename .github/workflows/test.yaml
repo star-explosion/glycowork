@@ -1,80 +1,17 @@
-name: Verify motif list extraction on updated SugarBase and run contributor checks
+name: Check cold motif list extraction and peak RSS on two glycomics datasets and SugarBase
 on:
   push:
-    branches: ['verify/motif-dev-bea60ea']
+    branches: ['verify/motif-peak-bea60ea']
 permissions:
   contents: read
 jobs:
-  checks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      OPENBLAS_NUM_THREADS: '1'
-      OMP_NUM_THREADS: '1'
-      PIP_NO_CACHE_DIR: '1'
-      MPLBACKEND: Agg
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: bea60ea75e71fa64fe13f498fd5d2fa1d8fdba9f
-          fetch-depth: 3
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - name: Install Quarto and the project development environment
-        id: install
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = bea60ea75e71fa64fe13f498fd5d2fa1d8fdba9f
-          test "$(git rev-parse HEAD^)" = 21425e2402a300259c29511358d78fe1c274fd39
-          test "$(git rev-parse HEAD^^)" = 51c7758228f7855e29d23a0755e932acbf696567
-          git update-ref refs/remotes/origin/dev HEAD^^
-          git diff --check origin/dev...HEAD
-          git diff --stat origin/dev...HEAD
-          git log -3 --format=%H
-          curl -fLsS --retry 2 -o "$RUNNER_TEMP/quarto.deb" https://github.com/quarto-dev/quarto-cli/releases/download/v1.11.10/quarto-1.11.10-linux-amd64.deb
-          dpkg-deb -x "$RUNNER_TEMP/quarto.deb" "$RUNNER_TEMP/q"
-          export PATH="$RUNNER_TEMP/q/opt/quarto/bin:$PATH"
-          echo "$RUNNER_TEMP/q/opt/quarto/bin" >> "$GITHUB_PATH"
-          quarto --version
-          python --version
-          python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch<2.16'
-          python -m pip install -e '.[all,dev]' pycodestyle
-          python -m pip list | grep -Ei 'nbdev|torch|pandas|numpy|glycowork'
-          python -c 'import glycowork;print(glycowork.__file__)'
-          git diff --exit-code -- glycowork tests
-      - name: Install notebook hooks
-        run: nbdev-install-hooks
-      - name: Prepare notebooks
-        if: always() && steps.install.outcome == 'success'
-        run: |
-          set -euo pipefail
-          nbdev-prepare
-          git diff --stat -- glycowork tests
-          git diff --exit-code -- glycowork/motif/annotate.py tests/test_core_functions.py
-          git restore --worktree --source=HEAD -- glycowork/__init__.py glycowork/_modidx.py
-          git diff --exit-code -- glycowork tests
-      - name: Check changed lines against dev
-        if: always() && steps.install.outcome == 'success'
-        run: |
-          git diff --exit-code -- glycowork tests
-          python .github/scripts/check_style.py --diff origin/dev...HEAD glycowork tests bin
-      - name: Run all project tests
-        if: always() && steps.install.outcome == 'success'
-        run: |
-          git diff --exit-code -- glycowork tests
-          cd tests
-          pytest -q --tb=short
-
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        pandas: ['2.2.3','3.*']
+        pandas: ['3.1.2']
     env:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
@@ -120,45 +57,54 @@ jobs:
           sys.modules[spec.name]=original
           spec.loader.exec_module(original)
           funcs=[original.get_k_saccharides,annotate.get_k_saccharides]
+          import json,subprocess,statistics
           print('ENV',sys.version,pd.__version__,np.__version__,platform.platform())
-          print('ENV',annotate.__file__,original.__file__)
-          def check(xs,**kwargs):
-              counts=[f(xs,**kwargs) for f in funcs]
-              pd.testing.assert_frame_equal(*counts,check_exact=True)
-              results=[f(xs,just_motifs=True,**kwargs) for f in funcs]
-              assert results[0]==results[1],(str(xs)[:60],kwargs)
-              want=[[k for k,v in row.items() if v>0] for _,row in counts[0].iterrows()]
-              assert results[1]==want,(str(xs)[:60],kwargs)
-              assert all(type(row) is list and all(type(x) is str for x in row) for row in results[1])
-              return len(want)
-          cases=rows=0
-          batch=["Gal(b1-4)[Fuc(a1-3)]GlcNAc","Gal","Gal(b1-4)[Fuc(a1-3)]GlcNAc"]
-          for xs in [[],batch,batch[0],set(batch),["Gal(b1-4)Gal(b1-4)GlcNAc","Man(a1-3)Man","Gal(?1-?)GlcNAc"],["Neu5Ac(a2-6)GalNAc","Neu5Gc(a2-6)GalNAc","H1N2F1A1"]]:
-              for size in (2,3):
-                  for up in [False,True]:
-                      for term in [False,True]:
-                          rows+=check(xs,size=size,up_to=up,terminal=term)
-                          cases+=1
-          for xs in [["H5N4F1E1L1","H5N4E2"],batch]:
-              rows+=check(xs,size=1,up_to=True)
-              cases+=1
-          print("MATCH edge",cases,rows)
+          worker="""
+          import importlib.util,sys,resource,time,json
+          from pathlib import Path
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).resolve()==Path("glycowork/motif/annotate.py").resolve()
+          spec=importlib.util.spec_from_file_location("original_annotate","original_annotate.py")
+          orig=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=orig
+          spec.loader.exec_module(orig)
+          seq=json.load(sys.stdin)
+          run=[orig,annotate][int(sys.argv[1])].get_k_saccharides
+          before=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          start=time.perf_counter_ns()
+          out=run(seq,size=2,just_motifs=True,up_to=True)
+          dt=(time.perf_counter_ns()-start)/1e6
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          print(json.dumps([before/1024,peak/1024,dt,out]))
+          """
           xs=loader.df_glycan.glycan.tolist()
-          print('DATA',len(xs))
-          for n,ss in [('first128',xs[:128]),('first1500',xs[:1500]),('spread1500',[xs[i] for i in np.linspace(0,len(xs)-1,1500,dtype=int)])]:
-              for up in (False,True):
-                  m=check(ss,size=2,up_to=up)
-                  print("MATCH dataset",n,up,m)
-                  times=[[],[]]
-                  for i in range(10):
-                      outputs=[None,None]
-                      for k in (i%2,1-i%2):
-                          start=time.perf_counter()
-                          outputs[k]=funcs[k](ss,size=2,up_to=up,just_motifs=True)
-                          t=1000*(time.perf_counter()-start)
-                          if i>=2:times[k].append(t)
-                      assert outputs[0]==outputs[1]
-                  a,b=map(statistics.median,times)
-                  print('RESULT',n,up,a,b,100*(1-b/a),sum(x>y for x,y in zip(*times)))
-                  print('TIMES',times)
+          data={}
+          for tag,n in [('N',179),('O',17)]:
+              seq=pd.read_csv(f'glycowork/glycan_data/datasets/glycomics_human_prostate_{tag}_PMC8010466.csv')['glycan'].tolist()
+              assert len(seq)==n
+              data[tag]=seq
+          data['spread']=[xs[i] for i in np.linspace(0,len(xs)-1,1500,dtype=int)]
+          for key,seq in data.items():
+              df0,df1=[f(seq,size=2,up_to=True) for f in funcs]
+              pd.testing.assert_frame_equal(df0,df1,check_exact=True)
+              want=[[k for k,v in row.items() if v>0] for _,row in df0.iterrows()]
+              print('DATA',key,df0.shape,sum(map(len,want)))
+              assert len(want)==len(seq)
+              before=[[],[]]
+              times=[[],[]]
+              peaks=[[],[]]
+              for i in range(7):
+                  for k in (i%2,1-i%2):
+                      raw=subprocess.check_output([sys.executable,'-c',worker,str(k)],input=json.dumps(seq),text=True,timeout=100)
+                      pre,peak,dt,out=json.loads(raw.splitlines()[-1])
+                      assert out==want,(key,k,i)
+                      if i:
+                          before[k].append(pre)
+                          peaks[k].append(peak)
+                          times[k].append(dt)
+              print('MATCH',key,'14 new processes')
+              for label,vals in [('preMiB',before),('peakMiB',peaks),('ms',times)]:
+                  a,b=map(statistics.median,vals)
+                  print('RESULT',key,label,a,b,'wins',sum(x>y for x,y in zip(*vals)))
+                  print('TIMES',key,label,vals)
           PY
