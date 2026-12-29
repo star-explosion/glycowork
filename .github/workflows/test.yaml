@@ -1,7 +1,7 @@
 name: Run glycowork contributor checks for motif selection
 on:
   push:
-    branches: ['verify/motif-dev-checks-de6b2ea']
+    branches: ['verify/motif-clean-tests-890bfba']
 permissions:
   contents: read
 jobs:
@@ -48,7 +48,13 @@ jobs:
         run: nbdev-install-hooks
       - name: Prepare notebooks
         if: always() && steps.install.outcome == 'success'
-        run: nbdev-prepare
+        run: |
+          set -euo pipefail
+          nbdev-prepare
+          git diff --stat -- glycowork tests
+          git diff --exit-code -- glycowork/motif/annotate.py tests/test_core_functions.py
+          git restore --worktree --source=HEAD -- glycowork/__init__.py glycowork/_modidx.py
+          git diff --exit-code -- glycowork tests
       - name: Check changed lines against dev
         if: always() && steps.install.outcome == 'success'
         run: |
