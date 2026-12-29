@@ -1,39 +1,100 @@
-name: 'nbdev-ci'
+name: Compare motif lists and counts on SugarBase
 on:
-  workflow_dispatch:
-  pull_request:
   push:
-    branches: [master, dev]
-
+    branches: ['verify/motif-lists-72f2430']
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps: 
-        - uses: actions/checkout@v7
-        - uses: actions/setup-python@v7
-          with:
-            python-version: '3.11'
-            cache: "pip"
-            cache-dependency-path: pyproject.toml
-        - name: Cache HuggingFace models
-          uses: actions/cache@v6
-          with:
-            path: ~/.cache/huggingface/hub
-            key: hf-glycowork-models-v1
-        - name: Test with nbdev
-          shell: bash
-          run: |
-            set -ux
-            python -m pip install --upgrade pip
-            echo "Doing editable install..."
-            python -m pip install --editable ".[dev]"
-            echo "Testing notebooks"
-            nbdev-test
-            
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.2.3','3.*']
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: de6b2ea946529a558828350da4953960b5f9e9ca
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check source revisions and install the base dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = de6b2ea946529a558828350da4953960b5f9e9ca
+          test "$(git rev-parse HEAD^)" = 72f2430805c0b618e5e2bccdf7aa6b1817afcf43
+          git diff --check HEAD^ HEAD
+          git update-ref refs/remotes/origin/dev HEAD^
+          git show HEAD^:glycowork/motif/annotate.py > original_annotate.py
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}' pycodestyle
+          git diff --exit-code -- glycowork tests
+      - name: Check changed lines
+        run: python .github/scripts/check_style.py --diff origin/dev...HEAD glycowork tests bin
+      - name: Compare both modules on the same inputs
+        if: success() || failure()
+        run: |
+          python -u - <<'PY'
+          import inspect,statistics,sys,time,platform,os
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          from glycowork.glycan_data import loader
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).resolve()==Path("glycowork/motif/annotate.py").resolve()
+          import importlib.util
+          spec=importlib.util.spec_from_file_location('original_annotate','original_annotate.py')
+          original=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=original
+          spec.loader.exec_module(original)
+          funcs=[original.get_k_saccharides,annotate.get_k_saccharides]
+          print('ENV',sys.version,pd.__version__,np.__version__,platform.platform())
+          print('ENV',annotate.__file__,original.__file__)
+          def check(xs,**kwargs):
+              counts=[f(xs,**kwargs) for f in funcs]
+              pd.testing.assert_frame_equal(*counts,check_exact=True)
+              results=[f(xs,just_motifs=True,**kwargs) for f in funcs]
+              assert results[0]==results[1],(str(xs)[:60],kwargs)
+              want=[[k for k,v in row.items() if v>0] for _,row in counts[0].iterrows()]
+              assert results[1]==want,(str(xs)[:60],kwargs)
+              assert all(type(row) is list and all(type(x) is str for x in row) for row in results[1])
+              return len(want)
+          cases=rows=0
+          batch=["Gal(b1-4)[Fuc(a1-3)]GlcNAc","Gal","Gal(b1-4)[Fuc(a1-3)]GlcNAc"]
+          for xs in [[],batch,batch[0],set(batch),["Gal(b1-4)Gal(b1-4)GlcNAc","Man(a1-3)Man","Gal(?1-?)GlcNAc"],["Neu5Ac(a2-6)GalNAc","Neu5Gc(a2-6)GalNAc","H1N2F1A1"]]:
+              for size in (2,3):
+                  for up in [False,True]:
+                      for term in [False,True]:
+                          rows+=check(xs,size=size,up_to=up,terminal=term)
+                          cases+=1
+          for xs in [["H5N4F1E1L1","H5N4E2"],batch]:
+              rows+=check(xs,size=1,up_to=True)
+              cases+=1
+          print("MATCH edge",cases,rows)
+          xs=loader.df_glycan.glycan.tolist()
+          print('DATA',len(xs))
+          for n in (128,1500):
+              ss=xs[:n]
+              for up in (False,True):
+                  m=check(ss,size=2,up_to=up)
+                  print("MATCH dataset",n,up,m)
+                  times=[[],[]]
+                  for i in range(10):
+                      outputs=[None,None]
+                      for k in (i%2,1-i%2):
+                          start=time.perf_counter()
+                          outputs[k]=funcs[k](ss,size=2,up_to=up,just_motifs=True)
+                          t=1000*(time.perf_counter()-start)
+                          if i>=2:times[k].append(t)
+                      assert outputs[0]==outputs[1]
+                  a,b=map(statistics.median,times)
+                  print('RESULT',n,up,a,b,100*(1-b/a),sum(x>y for x,y in zip(*times)))
+                  print('TIMES',times)
+          PY
