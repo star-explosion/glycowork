@@ -52,6 +52,7 @@
 - `annotate_dataset(n_jobs = 4)` counts known and custom motifs in several processes, for datasets of thousands of glycans; `n_jobs = -1` uses every CPU core (f7307f6)
 
 ##### Changed 🔄
+- `get_k_saccharides(just_motifs = True)` selects motif names from the count array without building a pandas Series per glycan (de6b2ea)
 - `annotate_dataset(feature_set = ['graph'])` computes the graph features once per glycan topology and is over twice as fast on 2,000 glycans, with identical results (727fe92)
 
 ##### Fixed 🐛
