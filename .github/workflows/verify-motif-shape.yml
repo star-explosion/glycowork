@@ -1,0 +1,112 @@
+name: Check motif list rows on small inputs and supported Python versions
+on:
+  push:
+    branches: ['verify/motif-shape-7ff2f39']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            pandas: '2.2.2'
+          - python: '3.14'
+            pandas: '3.1.2'
+    env:
+      PYTHONHASHSEED: '71'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ff2f394f38b4e8597cdfa88bf797ccbe6140b65
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '${{ matrix.python }}'
+      - name: Check exact versions and prepare reference code
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 7ff2f394f38b4e8597cdfa88bf797ccbe6140b65
+          test "$(git rev-parse HEAD^)" = 7b0d0b07071d361c67030b19e8d4e6b46c47a5ca
+          test "$(git rev-parse HEAD^^)" = 3b2a91f3cd24ef7f36526cc93172f993c1d95f5c
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- glycowork/)" = glycowork/motif/annotate.py
+          git show HEAD^^:glycowork/motif/annotate.py > original_annotate.py
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}'
+          git diff --exit-code HEAD -- glycowork tests
+      - name: Compare ordered rows to the parent and the positive count columns
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import platform, statistics, time
+          from pathlib import Path
+          from collections import Counter
+          import pandas as pd
+          import numpy as np
+          from glycowork.motif import annotate
+          import original_annotate as original
+          assert Path(annotate.__file__).samefile('glycowork/motif/annotate.py')
+          assert Path(original.__file__).samefile('original_annotate.py')
+          print('ENV',platform.python_version(),pd.__version__,np.__version__)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          funcs=[original.get_k_saccharides,annotate.get_k_saccharides]
+          simple='Gal(b1-4)GlcNAc'
+          branch='Gal(b1-4)[Fuc(a1-3)]GlcNAc'
+          repeated='Gal(b1-4)Gal(b1-4)Gal'
+          mono=['Gal','GlcNAc','Gal']
+          batch=[branch,'Gal',branch,repeated,simple]
+          panels=[[], 'Gal', mono, simple, [simple,simple], batch, batch[::-1], set(batch),
+              ['Gal(?1-?)GlcNAc',simple,'Gal',simple],
+              ['Neu5Ac(a2-6)GalNAc','Neu5Gc(a2-6)GalNAc','Gal',simple],
+              ['Man1P(a1-6)Man1P','ManOP(a1-6)Man2P','Gal6S(b1-4)GlcNAc6S'],
+              ['H5N4F1E1L1','H5N4E2','H5N4F1E1L1']]
+          stats=Counter()
+          def verify(xs, size, up, terminal):
+              args=dict(size=size,up_to=up,terminal=terminal)
+              a,b=[f(xs,**args) for f in funcs]
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_like=False)
+              old,new=[f(xs,just_motifs=True,**args) for f in funcs]
+              expect=[[k for k,v in row.items() if v>0] for _,row in a.iterrows()]
+              assert old==new==expect,(xs,args,old,new,expect)
+              assert type(new) is list and all(type(row) is list and all(type(label) is str for label in row) for row in new)
+              stats['cases']+=1
+              stats['rows']+=len(new)
+              stats['empty_rows']+=new.count([])
+              stats['no_result']+=int(new==[])
+              stats['has_count_above_one']+=int((a.to_numpy()>1).any())
+              return new
+          for panel in panels:
+              for size in (1,2,3,4):
+                  for up in (False,True):
+                      for terminal in (False,True):
+                          verify(panel,size,up,terminal)
+          assert stats['cases']==192 and all(stats[k] for k in ('empty_rows','no_result','has_count_above_one'))
+          print('MATCH',dict(stats))
+          assert funcs[1](mono,just_motifs=True)==[]
+          assert funcs[1](mono,size=1,up_to=True,just_motifs=True)==[['Gal'],['GlcNAc'],['Gal']]
+          both=funcs[1](batch,just_motifs=True)
+          assert both[0]==both[2] and both[1]==[] and len(both[3])==1
+          print('ROWS',both)
+          for label,xs,size,up in [('one',simple,2,False),('mono',mono,1,True),('five',batch,2,False),('five_up',batch,2,True)]:
+              times=[[],[]]
+              for i in range(-2,12):
+                  for k in (i%2,1-i%2):
+                      fn=funcs[k]
+                      start=time.perf_counter_ns()
+                      for _ in range(50):
+                          out=fn(xs,just_motifs=True,up_to=up,size=size)
+                      elapsed=(time.perf_counter_ns()-start)/50000
+                      if i>=0: times[k].append(elapsed)
+                      if k==i%2: ref=out
+                      else: assert out==ref
+              a,b=times
+              print('RAW',label,times)
+              print('RESULT',label,'us/call',statistics.median(a),statistics.median(b),'paired',statistics.median(100*(1-y/x) for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+          PY
+          git diff --exit-code HEAD -- glycowork tests
