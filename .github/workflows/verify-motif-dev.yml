@@ -1,0 +1,653 @@
+name: Verify motif outputs and network analysis against latest dev
+on:
+  push:
+    branches: ['verify/motif-dev-f49c521']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PIP_NO_CACHE_DIR: '1'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install Quarto and the project development environment
+        id: install
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git update-ref refs/remotes/origin/dev HEAD^^
+          git diff --check origin/dev...HEAD
+          git diff --stat origin/dev...HEAD
+          git log -3 --format=%H
+          curl -fLsS --retry 2 -o "$RUNNER_TEMP/quarto.deb" https://github.com/quarto-dev/quarto-cli/releases/download/v1.11.10/quarto-1.11.10-linux-amd64.deb
+          dpkg-deb -x "$RUNNER_TEMP/quarto.deb" "$RUNNER_TEMP/q"
+          export PATH="$RUNNER_TEMP/q/opt/quarto/bin:$PATH"
+          echo "$RUNNER_TEMP/q/opt/quarto/bin" >> "$GITHUB_PATH"
+          quarto --version
+          python --version
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch<2.16'
+          python -m pip install -e '.[all,dev]' pycodestyle
+          python -m pip list | grep -Ei 'nbdev|torch|pandas|numpy|glycowork'
+          python -c 'import glycowork;print(glycowork.__file__)'
+          git diff --exit-code -- glycowork tests
+      - name: Install notebook hooks
+        run: nbdev-install-hooks
+      - name: Prepare notebooks
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          set -euo pipefail
+          nbdev-prepare
+          git diff --stat -- glycowork tests
+          git diff --exit-code -- glycowork/motif/annotate.py tests/test_core_functions.py
+          git restore --worktree --source=HEAD -- glycowork/__init__.py glycowork/_modidx.py
+          git diff --exit-code -- glycowork tests
+      - name: Check changed lines against dev
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          git diff --exit-code -- glycowork tests
+          python .github/scripts/check_style.py --diff origin/dev...HEAD glycowork tests bin
+      - name: Run all project tests
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          git diff --exit-code -- glycowork tests
+          cd tests
+          pytest -q --tb=short
+
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.2.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check source revisions and install the base dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git diff --check HEAD^^ HEAD
+          git update-ref refs/remotes/origin/dev HEAD^^
+          git show HEAD^^:glycowork/motif/annotate.py > original_annotate.py
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}' pycodestyle
+          git diff --exit-code -- glycowork tests
+      - name: Check changed lines
+        run: python .github/scripts/check_style.py --diff origin/dev...HEAD glycowork tests bin
+      - name: Compare both modules on the same inputs
+        if: success()
+        run: |
+          python -u - <<'PY'
+          import inspect,statistics,sys,time,platform,os
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          from glycowork.glycan_data import loader
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).resolve()==Path("glycowork/motif/annotate.py").resolve()
+          import importlib.util
+          spec=importlib.util.spec_from_file_location('original_annotate','original_annotate.py')
+          original=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=original
+          spec.loader.exec_module(original)
+          from itertools import permutations
+          old_body='    df_counts = pd.DataFrame(counts_dict)\n    if up_to:\n        combined_df = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)\n        return combined_df.apply(lambda x: list(combined_df.columns[x > 0]), axis = 1).tolist() if just_motifs else combined_df\n    return df_counts.apply(lambda x: list(df_counts.columns[x > 0]), axis = 1).tolist() if just_motifs else df_counts.fillna(0).astype(int)'
+          array_body='    df_counts = pd.DataFrame(counts_dict)\n    if up_to:\n        df_counts = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)\n    if just_motifs:\n        labels = df_counts.columns.to_numpy()\n        return [labels[row > 0].tolist() for row in df_counts.to_numpy()]\n    return df_counts if up_to else df_counts.fillna(0).astype(int)'
+          contents=Path("original_annotate.py").read_text()
+          assert contents.count(old_body)==1
+          Path("array_annotate.py").write_text(contents.replace(old_body,array_body))
+          spec=importlib.util.spec_from_file_location("array_annotate","array_annotate.py")
+          arr=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=arr
+          spec.loader.exec_module(arr)
+          funcs=[original.get_k_saccharides,arr.get_k_saccharides,annotate.get_k_saccharides]
+          def bench(tag,inputs,size,up):
+              assert check(inputs,size=size,up_to=up)==len(inputs)
+              times=[[],[],[]]
+              for i,order in enumerate([(2,1,0),(0,1,2)]+list(permutations(range(3)))*2):
+                  outputs=[None]*3
+                  for k in order:
+                      start=time.perf_counter_ns()
+                      outputs[k]=funcs[k](inputs,size=size,up_to=up,just_motifs=True)
+                      dt=(time.perf_counter_ns()-start)/1e6
+                      if i>=2:times[k].append(dt)
+                  assert outputs[0]==outputs[1]==outputs[2]
+              a,b,c=map(statistics.median,times)
+              print('RESULT',tag,size,up,*[round(t,4)for t in (a,b,c)])
+              for idx in [0,1]:
+                  print('PAIRED',tag,size,up,idx,round(statistics.median(100*(1-y/x)for x,y in zip(times[idx],times[2])),3),sum(y<x for x,y in zip(times[idx],times[2])))
+              print('TIMES',tag,size,up,times)
+          print('ENV',sys.version,pd.__version__,np.__version__,platform.platform())
+          print('ENV',annotate.__file__,original.__file__)
+          def check(xs,**kwargs):
+              counts=[f(xs,**kwargs) for f in funcs]
+              for other in counts[1:]:pd.testing.assert_frame_equal(counts[0],other,check_exact=True)
+              results=[f(xs,just_motifs=True,**kwargs) for f in funcs]
+              assert results[0]==results[1]==results[2],(str(xs)[:60],kwargs)
+              want=[[k for k,v in row.items() if v>0] for _,row in counts[0].iterrows()]
+              assert results[1]==want,(str(xs)[:60],kwargs)
+              assert all(type(row) is list and all(type(x) is str for x in row) for result in results for row in result)
+              return len(want)
+          cases=rows=0
+          batch=["Gal(b1-4)[Fuc(a1-3)]GlcNAc","Gal","Gal(b1-4)[Fuc(a1-3)]GlcNAc"]
+          for xs in [[],batch,batch[0],set(batch),["Gal(b1-4)Gal(b1-4)GlcNAc","Man(a1-3)Man","Gal(?1-?)GlcNAc"],["Neu5Ac(a2-6)GalNAc","Neu5Gc(a2-6)GalNAc","H1N2F1A1"]]:
+              for size in (2,3):
+                  for up in [False,True]:
+                      for term in [False,True]:
+                          rows+=check(xs,size=size,up_to=up,terminal=term)
+                          cases+=1
+          for xs in [["H5N4F1E1L1","H5N4E2"],batch]:
+              rows+=check(xs,size=1,up_to=True)
+              cases+=1
+          print("MATCH edge",cases,rows)
+          xs=loader.df_glycan.glycan.tolist()
+          print('DATA',len(xs))
+          for extra in [
+              ["Gal(b1-4)Gal(b1-4)Gal","Gal","Gal(b1-4)Gal(b1-4)Gal"],
+              ["Neu5Ac(a2-6)Gal","Neu5Gc(a2-6)Gal","Gal(b1-4)GlcNAc","Gal(?1-?)GlcNAc"],
+              ["Man1P(a1-6)Man1P","ManOP(a1-6)Man2P","Gal6S(b1-4)GlcNAc6S"],
+              ["Fuc(a1-2)Gal(b1-3)GalNAc","H1N2F1A1","Neu5Ac(a2-6)GalNAc","Neu5Gc(a2-6)GalNAc"],
+          ]:
+              for size in (1,2,3):
+                  for up in (False,True):
+                      for term in (False,True):
+                          rows+=check(extra,size=size,up_to=up,terminal=term)
+                          cases+=1
+          print("MATCH total edge",cases,rows)
+          for n,ss in [('first128',xs[:128]),('first1500',xs[:1500]),('spread1500',[xs[i] for i in np.linspace(0,len(xs)-1,1500,dtype=int)])]:
+              for up in (False,True):
+                  bench(n,ss,2,up)
+          for up in (False,True):
+              bench("spread300",[xs[i] for i in np.linspace(0,len(xs)-1,300,dtype=int)],3,up)
+          PY
+
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check source revisions and install the base dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git diff --check HEAD^^ HEAD
+          git update-ref refs/remotes/origin/dev HEAD^^
+          git show HEAD^^:glycowork/motif/annotate.py > original_annotate.py
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}' pycodestyle
+          git diff --exit-code -- glycowork tests
+      - name: Check changed lines
+        run: python .github/scripts/check_style.py --diff origin/dev...HEAD glycowork tests bin
+      - name: Compare both modules on the same inputs
+        if: success()
+        run: |
+          python -u - <<'PY'
+          import inspect,statistics,sys,time,platform,os
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          from glycowork.glycan_data import loader
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).resolve()==Path("glycowork/motif/annotate.py").resolve()
+          import importlib.util
+          spec=importlib.util.spec_from_file_location('original_annotate','original_annotate.py')
+          original=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=original
+          spec.loader.exec_module(original)
+          funcs=[original.get_k_saccharides,annotate.get_k_saccharides]
+          import json,subprocess,statistics
+          print('ENV',sys.version,pd.__version__,np.__version__,platform.platform())
+          worker="""
+          import importlib.util,sys,resource,time,json
+          from pathlib import Path
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).resolve()==Path("glycowork/motif/annotate.py").resolve()
+          spec=importlib.util.spec_from_file_location("original_annotate","original_annotate.py")
+          orig=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=orig
+          spec.loader.exec_module(orig)
+          seq=json.load(sys.stdin)
+          run=[orig,annotate][int(sys.argv[1])].get_k_saccharides
+          def vmhwm():
+              return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])
+          inherited=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          before=vmhwm()
+          start=time.perf_counter_ns()
+          out=run(seq,size=2,just_motifs=True,up_to=True)
+          dt=(time.perf_counter_ns()-start)/1e6
+          peak=vmhwm()
+          print(json.dumps([before/1024,peak/1024,dt,out,inherited/1024]))
+          """
+          xs=loader.df_glycan.glycan.tolist()
+          data={}
+          for tag,n in [('N',179),('O',17)]:
+              seq=pd.read_csv(f'glycowork/glycan_data/datasets/glycomics_human_prostate_{tag}_PMC8010466.csv')['glycan'].tolist()
+              assert len(seq)==n
+              data[tag]=seq
+          print('SugarBase',len(xs))
+          data['spread']=[xs[i] for i in np.linspace(0,len(xs)-1,1500,dtype=int)]
+          for key,seq in data.items():
+              df0,df1=[f(seq,size=2,up_to=True) for f in funcs]
+              pd.testing.assert_frame_equal(df0,df1,check_exact=True)
+              want=[[k for k,v in row.items() if v>0] for _,row in df0.iterrows()]
+              print('DATA',key,df0.shape,sum(map(len,want)))
+              assert len(want)==len(seq)
+              before=[[],[]]
+              times=[[],[]]
+              peaks=[[],[]]
+              for i in range(7):
+                  for k in (i%2,1-i%2):
+                      raw=subprocess.check_output([sys.executable,'-c',worker,str(k)],input=json.dumps(seq),text=True,timeout=100)
+                      pre,peak,dt,out,oldpeak=json.loads(raw.splitlines()[-1])
+                      assert out==want,(key,k,i)
+                      assert peak>=pre>0
+                      if i==0:print('CONTROL',key,k,'rusage at start',oldpeak,'VmHWM pre/post',pre,peak)
+                      if i:
+                          before[k].append(pre)
+                          peaks[k].append(peak)
+                          times[k].append(dt)
+              print('MATCH',key,'14 new processes')
+              for label,vals in [('preMiB',before),('peakMiB',peaks),('ms',times)]:
+                  a,b=map(statistics.median,vals)
+                  print('RESULT',key,label,a,b,'wins',sum(x>y for x,y in zip(*vals)))
+                  print('TIMES',key,label,vals)
+          PY
+
+  tables:
+    if: github.repository == 'star-explosion/glycowork'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify both sources, data and dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git log -3 --format=%H
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- glycowork/)" = glycowork/motif/annotate.py
+          mkdir dev-source
+          git archive HEAD^^ glycowork | tar -x -C dev-source
+          for f in glycowork/glycan_data/datasets/glycomics_human_prostate_{N,O}_PMC8010466.csv; do
+            cmp "$f" "dev-source/$f"
+            wc -lc "$f"
+          done
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==3.1.2'
+          git diff --exit-code -- glycowork tests
+      - name: Compare complete first and repeated calls with a fresh interpreter per version and pair
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          import json, sys, subprocess, statistics
+          worker = """
+          import contextlib, io, json, sys, time, gc
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import networkx as nx
+          from glycowork.motif import annotate
+          from glycowork.network import biosynthesis as bn
+          from glycowork.glycan_data import loader
+          for m in (bn, annotate, loader):
+              assert Path(m.__file__).resolve().is_relative_to(Path.cwd()/'glycowork')
+          assert bn.get_k_saccharides is annotate.get_k_saccharides
+          fn=Path('glycowork/glycan_data/datasets/glycomics_human_prostate_'+sys.argv[1]+'_PMC8010466.csv')
+          ref=bn._reference_disaccharides
+          assert ref.cache_info().currsize == 0
+          def normalize(x):
+              if isinstance(x,(set,frozenset)): return sorted(x)
+              if isinstance(x,np.generic): return x.item()
+              if isinstance(x,np.ndarray): return x.tolist()
+              raise TypeError(type(x))
+          def snapshot(graph):
+              return (dict(graph.graph),sorted(graph.nodes(data=True)),sorted(graph.edges(data=True)))
+          def hwm():
+              return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])/1024
+          timings=[]
+          signature=None
+          with contextlib.redirect_stdout(io.StringIO()):
+              for i in range(3):
+                  gc.collect()
+                  t0=time.perf_counter_ns()
+                  frame=pd.read_csv(fn)
+                  net=bn.construct_network(frame)
+                  t1=time.perf_counter_ns()
+                  result,added=bn.extend_network(net)
+                  t2=time.perf_counter_ns()
+                  timings.append([(t2-t0)/1e6,(t1-t0)/1e6,(t2-t1)/1e6,hwm()])
+                  assert (ref.cache_info().hits, ref.cache_info().misses)==(i,1)
+                  assert not frame.empty and len(net)>0 and len(result)>=len(net)
+                  value=json.dumps([snapshot(net),snapshot(result),sorted(added)],sort_keys=True,default=normalize)
+                  if i==0:signature=value
+                  else:assert signature==value
+              label=bn.get_class(next(iter(net.nodes())))
+              names=sorted(ref(label))
+              assert names and ref.cache_info().hits==3
+          print(json.dumps(dict(stats=timings,values=[signature,names],meta=[sys.argv[1],frame.shape,label,len(net),len(result),len(added),len(names),pd.__version__,np.__version__,nx.__version__,str(Path(annotate.__file__).resolve())])))
+          """
+          print('ENV',sys.version)
+          for table in ('N','O'):
+              expected=None
+              times=[[],[]]
+              for i in range(-1,6):
+                  for k in ([0,1] if i%2==0 else [1,0]):
+                      r=subprocess.run([sys.executable,'-B','-c',worker,table],cwd=['dev-source','.'][k],text=True,stdout=subprocess.PIPE,check=True,timeout=240)
+                      d=json.loads(r.stdout.splitlines()[-1])
+                      if expected is None:expected=d['values']
+                      assert d['values']==expected
+                      if i<0:print('CHECK',k,d['meta'])
+                      else:times[k].append(d['stats'])
+                  print('PAIR',table,i,'match')
+              print('MATCH',table,'14 fresh processes incl. warmup, 3 full calls each')
+              for mode in ['first','repeat']:
+                  for j,key in enumerate(['complete_ms','load_construct_ms','extend_ms','peak_MiB']):
+                      if j==3 and mode=='repeat':continue
+                      x,y=([row[0][j] if mode=='first' else statistics.median([row[1][j],row[2][j]])for row in group]for group in times)
+                      print('RAW',table,mode,key,[x,y])
+                      print('RESULT',table,mode,key,statistics.median(x),statistics.median(y),statistics.median(100*(1-b/a)for a,b in zip(x,y)),sum(b<a for a,b in zip(x,y)))
+          PY
+          git diff --exit-code HEAD -- glycowork tests
+
+  rows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            pandas: '2.2.2'
+          - python: '3.14'
+            pandas: '3.1.2'
+    env:
+      PYTHONHASHSEED: '71'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '${{ matrix.python }}'
+      - name: Check exact versions and prepare reference code
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- glycowork/)" = glycowork/motif/annotate.py
+          git show HEAD^^:glycowork/motif/annotate.py > original_annotate.py
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}'
+          git diff --exit-code HEAD -- glycowork tests
+      - name: Compare ordered rows to the parent and the positive count columns
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import platform, statistics, time
+          from pathlib import Path
+          from collections import Counter
+          import pandas as pd
+          import numpy as np
+          from glycowork.motif import annotate
+          import original_annotate as original
+          assert Path(annotate.__file__).samefile('glycowork/motif/annotate.py')
+          assert Path(original.__file__).samefile('original_annotate.py')
+          print('ENV',platform.python_version(),pd.__version__,np.__version__)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          funcs=[original.get_k_saccharides,annotate.get_k_saccharides]
+          simple='Gal(b1-4)GlcNAc'
+          branch='Gal(b1-4)[Fuc(a1-3)]GlcNAc'
+          repeated='Gal(b1-4)Gal(b1-4)Gal'
+          mono=['Gal','GlcNAc','Gal']
+          batch=[branch,'Gal',branch,repeated,simple]
+          panels=[[], 'Gal', mono, simple, [simple,simple], batch, batch[::-1], set(batch),
+              ['Gal(?1-?)GlcNAc',simple,'Gal',simple],
+              ['Neu5Ac(a2-6)GalNAc','Neu5Gc(a2-6)GalNAc','Gal',simple],
+              ['Man1P(a1-6)Man1P','ManOP(a1-6)Man2P','Gal6S(b1-4)GlcNAc6S'],
+              ['H5N4F1E1L1','H5N4E2','H5N4F1E1L1']]
+          stats=Counter()
+          def verify(xs, size, up, terminal):
+              args=dict(size=size,up_to=up,terminal=terminal)
+              a,b=[f(xs,**args) for f in funcs]
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_like=False)
+              old,new=[f(xs,just_motifs=True,**args) for f in funcs]
+              expect=[[k for k,v in row.items() if v>0] for _,row in a.iterrows()]
+              assert old==new==expect,(xs,args,old,new,expect)
+              assert type(new) is list and all(type(row) is list and all(type(label) is str for label in row) for row in new)
+              stats['cases']+=1
+              stats['rows']+=len(new)
+              stats['empty_rows']+=new.count([])
+              stats['no_result']+=int(new==[])
+              stats['has_count_above_one']+=int((a.to_numpy()>1).any())
+              return new
+          for panel in panels:
+              for size in (1,2,3,4):
+                  for up in (False,True):
+                      for terminal in (False,True):
+                          verify(panel,size,up,terminal)
+          assert stats['cases']==192 and all(stats[k] for k in ('empty_rows','no_result','has_count_above_one'))
+          print('MATCH',dict(stats))
+          simple_monos = ['Gal','Glc','Gal']
+          rows = verify(simple_monos,3,True,False)
+          assert rows == [['Gal'],['Glc'],['Gal']]
+          print('ONLY_MONOS',rows)
+          blend = ['H5N4F1E1L1',simple,'Gal',branch,'H5N4F1E1L1','Neu5Gc(a2-6)GalNAc']
+          for size in (2,3):
+              for terminal in (False,True):
+                  rows = verify(blend,size,True,terminal)
+                  assert len(rows)==6 and rows[0]==rows[4]
+          assert stats['cases']==197
+          print('EXTENDED',dict(stats))
+          assert funcs[1](mono,just_motifs=True)==[]
+          assert funcs[1](mono,size=1,up_to=True,just_motifs=True)==[['Gal'],['GlcNAc'],['Gal']]
+          both=funcs[1](batch,just_motifs=True)
+          assert both[0]==both[2] and both[1]==[] and len(both[3])==1
+          print('ROWS',both)
+          for label,xs,size,up in [('one',simple,2,False),('mono',mono,1,True),('five',batch,2,False),('five_up',batch,2,True)]:
+              times=[[],[]]
+              for i in range(-2,12):
+                  for k in (i%2,1-i%2):
+                      fn=funcs[k]
+                      start=time.perf_counter_ns()
+                      for _ in range(50):
+                          out=fn(xs,just_motifs=True,up_to=up,size=size)
+                      elapsed=(time.perf_counter_ns()-start)/50000
+                      if i>=0: times[k].append(elapsed)
+                      if k==i%2: ref=out
+                      else: assert out==ref
+              a,b=times
+              print('RAW',label,times)
+              print('RESULT',label,'us/call',statistics.median(a),statistics.median(b),'paired',statistics.median(100*(1-y/x) for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+          PY
+          git diff --exit-code HEAD -- glycowork tests
+
+  caller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.11', pandas: '2.2.2'}
+          - {python: '3.12', pandas: '3.1.2'}
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dce0aa7ca26253ca30c70d371aca06db58041204
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check source revisions and install the base dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = dce0aa7ca26253ca30c70d371aca06db58041204
+          test "$(git rev-parse HEAD^)" = 542da8628e783f8d666e84f9f30d979f3021eb15
+          test "$(git rev-parse HEAD^^)" = f49c521365387f10eb5709981c2a571a83df7869
+          git diff --check HEAD^^ HEAD
+          git update-ref refs/remotes/origin/dev HEAD^^
+          git diff --exit-code HEAD^^ HEAD -- glycowork/network/biosynthesis.py
+          mkdir dev-source
+          git archive HEAD^^ glycowork tests/test_core_functions.py | tar -x -C dev-source
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==${{ matrix.pandas }}'
+          git diff --exit-code -- glycowork tests
+      - name: Check outputs and measure complete calls in separate processes
+        run: |
+          python -u - <<'PY'
+          import ast, json, os, sys, platform, statistics, subprocess, time
+          from pathlib import Path
+          worker = """
+          import ast,contextlib,io,json,sys,time
+          from pathlib import Path
+          import networkx as nx
+          import numpy as np
+          import pandas as pd
+          from glycowork.motif import annotate
+          from glycowork.network import biosynthesis as bn
+          from glycowork.glycan_data import loader
+          for m in (bn,annotate,loader):
+              assert Path(m.__file__).resolve().is_relative_to(Path.cwd()/'glycowork')
+          assert bn.get_k_saccharides is annotate.get_k_saccharides
+          fn=sys.argv[1]
+          src=ast.parse(Path('tests/test_core_functions.py').read_text())
+          defn=next(n for n in src.body if isinstance(n,ast.FunctionDef) and n.name==fn)
+          glycans=ast.literal_eval(next(n for n in defn.body if isinstance(n,ast.Assign)and n.targets[0].id=='glycans').value)
+          with contextlib.redirect_stdout(io.StringIO()):
+              graph=bn.construct_network(glycans)
+              ref=bn._reference_disaccharides
+              assert ref.cache_info().currsize==0
+              klass=bn.get_class(next(iter(graph.nodes())))
+              def hwm():
+                  return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])/1024
+              def call(strict):
+                  g=graph.copy()
+                  started=time.perf_counter_ns()
+                  graph_out,added=bn.extend_network(g,steps=1,to_extend="all",strict_context=strict)
+                  elapsed=(time.perf_counter_ns()-started)/1e6
+                  return elapsed,(dict(graph_out.graph),sorted(graph_out.nodes(data=True)),sorted(graph_out.edges(data=True)),sorted(added))
+              pre=hwm()
+              first,out=call(False)
+              peak=hwm()
+              assert (ref.cache_info().misses,ref.cache_info().hits)==(1,0)
+              hits=[]
+              stricts=[]
+              for i in range(10):
+                  duration,z=call(False)
+                  assert z==out
+                  hits.append(duration)
+              assert (ref.cache_info().misses,ref.cache_info().hits)==(1,10)
+              for i in range(11):
+                  duration,z=call(True)
+                  if i==0:
+                      strict_out=z
+                  else:
+                      assert strict_out==z
+                      stricts.append(duration)
+              assert (ref.cache_info().misses,ref.cache_info().hits)==(1,10)
+              reference=sorted(ref(klass))
+              assert ref.cache_info().hits==11
+              assert reference
+          def normalize(x):
+              if isinstance(x,(set,frozenset)):return sorted(x)
+              if isinstance(x,np.generic):return x.item()
+              if isinstance(x,np.ndarray):return x.tolist()
+              raise TypeError(type(x))
+          print(json.dumps(dict(stats=[pre,peak,first,hits,stricts],correct=[out,strict_out,reference],meta=[fn,klass,len(glycans),len(graph),len(reference),pd.__version__,np.__version__,nx.__version__,str(Path(annotate.__file__).resolve())]),default=normalize,sort_keys=True))
+          """
+          print('ENV',sys.version,platform.platform())
+          for fn in ('extension_test_network','n_glycan_network'):
+              stats=[[[],[]] for _ in range(5)]
+              expected=None
+              for i in range(9):
+                  for k in [i%2,1-i%2]:
+                      root=['dev-source','.'][k]
+                      cmd=[sys.executable,'-c',worker,fn]
+                      r=subprocess.run(cmd,cwd=root,text=True,stdout=subprocess.PIPE,timeout=120,check=True)
+                      row=json.loads(r.stdout.splitlines()[-1])
+                      if expected is None:
+                          expected=row['correct']
+                      assert row['correct']==expected
+                      if not i:print('CONTROL',k,row['meta'])
+                      else:
+                          for ix,val in enumerate(row['stats']):
+                              stats[ix][k].append(statistics.median(val) if ix>=3 else val)
+              print('MATCH',fn,'18 processes incl. warmup with 1 first call, 10 hits, 11 strict calls each')
+              for tag,pair in zip(['preMiB','peakMiB','first','cached','strict'],stats):
+                  a,b=map(statistics.median,pair)
+                  print('RESULT',fn,tag,a,b,statistics.median(100*(1-y/x)for x,y in zip(*pair)),sum(y<x for x,y in zip(*pair)))
+                  print('TIMES',fn,tag,pair)
+          PY
