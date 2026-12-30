@@ -11,6 +11,7 @@ import numpy as np
 import re
 from collections import Counter, deque, defaultdict
 from functools import partial, lru_cache
+from itertools import compress
 from weakref import WeakKeyDictionary
 
 from glycowork.glycan_data import loader
@@ -985,11 +986,17 @@ def get_k_saccharides(
             counts_dict[n] = col = [0] * len(frags)
             for gi, c in (x for f in hits for x in occ[f]):
                 col[gi] += c
+    if just_motifs:
+        # Fragment counts are nonnegative, so they can select names in column order.
+        labels, columns = list(counts_dict), list(counts_dict.values())
+        if up_to:
+            labels = list(wga_letter.columns) + labels
+            columns = list((wga_letter.fillna(0).astype(int).to_numpy() > 0).T) + columns
+        return [list(compress(labels, row)) for row in zip(*columns)]
     df_counts = pd.DataFrame(counts_dict)
     if up_to:
-        combined_df = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)
-        return combined_df.apply(lambda x: list(combined_df.columns[x > 0]), axis = 1).tolist() if just_motifs else combined_df
-    return df_counts.apply(lambda x: list(df_counts.columns[x > 0]), axis = 1).tolist() if just_motifs else df_counts.fillna(0).astype(int)
+        df_counts = pd.concat([wga_letter, df_counts], axis = 1)
+    return df_counts.fillna(0).astype(int)
 
 
 def get_terminal_structures(
