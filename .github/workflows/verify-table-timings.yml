@@ -1,0 +1,117 @@
+name: Measure table loading and network analysis on the bundled glycomics tables
+on:
+  push:
+    branches: ['verify/motif-network-tables-7ff2f39']
+permissions:
+  contents: read
+jobs:
+  tables:
+    if: github.repository == 'star-explosion/glycowork'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '23'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ff2f394f38b4e8597cdfa88bf797ccbe6140b65
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify both sources, data and dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 7ff2f394f38b4e8597cdfa88bf797ccbe6140b65
+          test "$(git rev-parse HEAD^)" = 7b0d0b07071d361c67030b19e8d4e6b46c47a5ca
+          test "$(git rev-parse HEAD^^)" = 3b2a91f3cd24ef7f36526cc93172f993c1d95f5c
+          git log -3 --format=%H
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- glycowork/)" = glycowork/motif/annotate.py
+          mkdir dev-source
+          git archive HEAD^^ glycowork | tar -x -C dev-source
+          for f in glycowork/glycan_data/datasets/glycomics_human_prostate_{N,O}_PMC8010466.csv; do
+            cmp "$f" "dev-source/$f"
+            wc -lc "$f"
+          done
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==3.1.2'
+          git diff --exit-code -- glycowork tests
+      - name: Compare complete first and repeated calls with a fresh interpreter per version and pair
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          import json, sys, subprocess, statistics
+          worker = """
+          import contextlib, io, json, sys, time, gc
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import networkx as nx
+          from glycowork.motif import annotate
+          from glycowork.network import biosynthesis as bn
+          from glycowork.glycan_data import loader
+          for m in (bn, annotate, loader):
+              assert Path(m.__file__).resolve().is_relative_to(Path.cwd()/'glycowork')
+          assert bn.get_k_saccharides is annotate.get_k_saccharides
+          fn=Path('glycowork/glycan_data/datasets/glycomics_human_prostate_'+sys.argv[1]+'_PMC8010466.csv')
+          ref=bn._reference_disaccharides
+          assert ref.cache_info().currsize == 0
+          def normalize(x):
+              if isinstance(x,(set,frozenset)): return sorted(x)
+              if isinstance(x,np.generic): return x.item()
+              if isinstance(x,np.ndarray): return x.tolist()
+              raise TypeError(type(x))
+          def snapshot(graph):
+              return (dict(graph.graph),sorted(graph.nodes(data=True)),sorted(graph.edges(data=True)))
+          def hwm():
+              return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])/1024
+          timings=[]
+          signature=None
+          with contextlib.redirect_stdout(io.StringIO()):
+              for i in range(3):
+                  gc.collect()
+                  t0=time.perf_counter_ns()
+                  frame=pd.read_csv(fn)
+                  net=bn.construct_network(frame)
+                  t1=time.perf_counter_ns()
+                  result,added=bn.extend_network(net)
+                  t2=time.perf_counter_ns()
+                  timings.append([(t2-t0)/1e6,(t1-t0)/1e6,(t2-t1)/1e6,hwm()])
+                  assert (ref.cache_info().hits, ref.cache_info().misses)==(i,1)
+                  assert not frame.empty and len(net)>0 and len(result)>=len(net)
+                  value=json.dumps([snapshot(net),snapshot(result),sorted(added)],sort_keys=True,default=normalize)
+                  if i==0:signature=value
+                  else:assert signature==value
+              label=bn.get_class(next(iter(net.nodes())))
+              names=sorted(ref(label))
+              assert names and ref.cache_info().hits==3
+          print(json.dumps(dict(stats=timings,values=[signature,names],meta=[sys.argv[1],frame.shape,label,len(net),len(result),len(added),len(names),pd.__version__,np.__version__,nx.__version__,str(Path(annotate.__file__).resolve())])))
+          """
+          print('ENV',sys.version)
+          for table in ('N','O'):
+              expected=None
+              times=[[],[]]
+              for i in range(-1,6):
+                  for k in ([0,1] if i%2==0 else [1,0]):
+                      r=subprocess.run([sys.executable,'-B','-c',worker,table],cwd=['dev-source','.'][k],text=True,stdout=subprocess.PIPE,check=True,timeout=240)
+                      d=json.loads(r.stdout.splitlines()[-1])
+                      if expected is None:expected=d['values']
+                      assert d['values']==expected
+                      if i<0:print('CHECK',k,d['meta'])
+                      else:times[k].append(d['stats'])
+                  print('PAIR',table,i,'match')
+              print('MATCH',table,'14 fresh processes incl. warmup, 3 full calls each')
+              for mode in ['first','repeat']:
+                  for j,key in enumerate(['complete_ms','load_construct_ms','extend_ms','peak_MiB']):
+                      if j==3 and mode=='repeat':continue
+                      x,y=([row[0][j] if mode=='first' else statistics.median([row[1][j],row[2][j]])for row in group]for group in times)
+                      print('RAW',table,mode,key,[x,y])
+                      print('RESULT',table,mode,key,statistics.median(x),statistics.median(y),statistics.median(100*(1-b/a)for a,b in zip(x,y)),sum(b<a for a,b in zip(x,y)))
+          PY
+          git diff --exit-code HEAD -- glycowork tests
