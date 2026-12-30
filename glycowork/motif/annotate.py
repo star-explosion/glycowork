@@ -11,6 +11,7 @@ import numpy as np
 import re
 from collections import Counter, deque, defaultdict
 from functools import partial, lru_cache
+from itertools import compress
 from weakref import WeakKeyDictionary
 
 from glycowork.glycan_data import loader
@@ -955,6 +956,10 @@ def get_k_saccharides(
             member_cols = [m for m in members if m in wga_letter.columns]
             if member_cols:
                 wga_letter[cls] = wga_letter[member_cols].fillna(0).sum(axis = 1) + wga_letter[cls].fillna(0)
+    motif_lists = []
+    if just_motifs and up_to:
+        labels = list(wga_letter.columns)
+        motif_lists = [list(compress(labels, row)) for row in wga_letter.fillna(0).astype(int).to_numpy() > 0]
     counts_dict = {}
     for s in (range(2, size + 1) if up_to else (size,)):
         frags = [count_unique_subgraphs_of_size_k(g, size = s, terminal = terminal) for g in ggraphs]
@@ -982,14 +987,22 @@ def get_k_saccharides(
                                      for o in [_has_o(vgraphs[f]) or _has_o(m)] for a, b in zip(_sl(vgraphs[f]), _sl(m))) if chain[f] and chain[n] and len(vgraphs[f]) == len(m) else subgraph_isomorphism(vgraphs[f], m)
             hits = [vocab[i] for i in cand if contains(vocab[i])] if build_wildcard_cache(set(_sl(m))) or _has_o(m) else \
                 ([n] if n in vgraphs else []) + [vocab[i] for i in cand if i in fuzzy and vocab[i] != n and contains(vocab[i])]
+            if just_motifs:
+                # A glycan can match several fragments of the same motif. Append its name just once in column order.
+                if not motif_lists:
+                    motif_lists = [[] for _ in ggraphs]
+                for gi in {gi for f in hits for gi, _ in occ[f]}:
+                    motif_lists[gi].append(n)
+                continue
             counts_dict[n] = col = [0] * len(frags)
             for gi, c in (x for f in hits for x in occ[f]):
                 col[gi] += c
+    if just_motifs:
+        return motif_lists
     df_counts = pd.DataFrame(counts_dict)
     if up_to:
-        combined_df = pd.concat([wga_letter, df_counts], axis = 1).fillna(0).astype(int)
-        return combined_df.apply(lambda x: list(combined_df.columns[x > 0]), axis = 1).tolist() if just_motifs else combined_df
-    return df_counts.apply(lambda x: list(df_counts.columns[x > 0]), axis = 1).tolist() if just_motifs else df_counts.fillna(0).astype(int)
+        df_counts = pd.concat([wga_letter, df_counts], axis = 1)
+    return df_counts.fillna(0).astype(int)
 
 
 def get_terminal_structures(
