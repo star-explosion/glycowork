@@ -1,0 +1,133 @@
+name: Compare names and counts for 5000 SugarBase entries
+on:
+  push:
+    branches: ['verify/motif-presence-5000-753ed4f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/glycowork'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '0'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2b831702e5f874522e9ddc4681932ef66bb25e2f
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check source pair and bundled SugarBase dataset
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 2b831702e5f874522e9ddc4681932ef66bb25e2f
+          test "$(git rev-parse HEAD^)" = 7252a9d86656791f0dff8f0e5ad9727585d01854
+          test "$(git rev-parse HEAD^^)" = 753ed4ff77b61558e77abbff418e8ff43775634e
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- glycowork/)" = glycowork/motif/annotate.py
+          git diff HEAD^^ HEAD -- glycowork/
+          mkdir dev-source
+          git archive HEAD^^ glycowork | tar -x -C dev-source
+          cmp glycowork/glycan_data/v13_sugarbase.json.xz dev-source/glycowork/glycan_data/v13_sugarbase.json.xz
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install -e . 'pandas==3.1.2' 'numpy==2.6.0'
+          git diff --exit-code -- glycowork tests
+      - name: Check every row in both modes and measure first calls in alternating fresh processes
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          import json, statistics, sys, subprocess
+          import numpy as np
+          import pandas as pd
+          from glycowork.glycan_data import loader
+
+          worker="""
+          from pathlib import Path
+          import json, sys, time, gc
+          import numpy as np
+          import pandas as pd
+          from glycowork.glycan_data import loader
+          from glycowork.motif import annotate
+          assert Path(annotate.__file__).samefile('glycowork/motif/annotate.py')
+          assert Path(loader.__file__).samefile('glycowork/glycan_data/loader.py')
+          seq=json.load(sys.stdin)
+          names=sys.argv[1]=='names'
+          assert len(seq)==5000
+          run=annotate.get_k_saccharides
+          def hwm():
+              return int(Path('/proc/self/status').read_text().split('VmHWM:')[1].split()[0])/1024
+          gc.collect()
+          pre=hwm()
+          start=time.perf_counter_ns()
+          out=run(seq,just_motifs=True) if names else run(seq)
+          ms=(time.perf_counter_ns()-start)/1e6
+          post=hwm()
+          assert post>=pre>0 and len(out)==len(seq)
+          # Serialize only after sampling peak memory. Nonzeros, ordered columns, an
+          # exact index and integer dtypes uniquely describe the entire count table.
+          if names:
+              assert type(out) is list and all(type(r) is list and all(type(k) is str for k in r) for r in out)
+              payload=out
+          else:
+              assert type(out) is pd.DataFrame
+              assert isinstance(out.index,pd.RangeIndex) and out.index.equals(pd.RangeIndex(len(seq)))
+              assert out.index.name is None and out.columns.name is None
+              assert out.columns.is_unique and all(type(v) is str for v in out.columns)
+              assert (out.dtypes==np.dtype('int64')).all()
+              arr=out.to_numpy(copy=False)
+              assert arr.min()>=0 and arr.max()>=2
+              rows=[]
+              for row in arr:
+                  nz=np.flatnonzero(row)
+                  rows.append([nz.tolist(),row[nz].tolist()])
+              payload=[out.columns.tolist(), rows]
+          print(json.dumps([str(Path(annotate.__file__).resolve()),pre,post,ms,payload],separators=(',',':')))
+          """
+          seqs=loader.df_glycan.glycan.tolist()
+          assert len(seqs)==52995
+          panel=[seqs[i] for i in np.linspace(0,len(seqs)-1,5000,dtype=int)]
+          print('ENV',sys.version,pd.__version__,np.__version__)
+          print('INPUT',len(seqs),len(panel),len(set(panel)))
+          data=json.dumps(panel)
+          dirs=['dev-source','.']
+          ref=None
+          expect=None
+          results={k:[[],[]] for k in ['counts','names']}
+          for i in range(-1,6):
+              for mode in (['counts','names'] if i<0 or i%2==0 else ['names','counts']):
+                  for version in ([0,1] if i<0 or i%2==0 else [1,0]):
+                      p=subprocess.run([sys.executable,'-B','-c',worker,mode],input=data,cwd=dirs[version],text=True,stdout=subprocess.PIPE,check=True,timeout=150)
+                      src,pre,peak,ms,out=json.loads(p.stdout.splitlines()[-1])
+                      assert Path(src).samefile(Path(dirs[version])/'glycowork/motif/annotate.py')
+                      if mode=='counts':
+                          if ref is None:
+                              assert i==-1 and version==0
+                              ref=out
+                              labels,rows=ref
+                              expect=[[labels[j] for j in ix] for ix,val in rows]
+                              print('TABLE',len(rows),len(labels),sum(map(len,expect)),sum(len(r)==0 for r in expect),sum(max(val,default=0)>1 for ix,val in rows))
+                          assert out==ref
+                      else:
+                          assert out==expect
+                      print('MATCH',mode,i,version,src,pre,peak,ms)
+                      if i>=0:
+                          results[mode][version].append((ms,peak,pre))
+          print('ORDER dev candidate')
+          for mode,samples in results.items():
+              for k,metric in enumerate(['ms','peak_MiB','pre_MiB']):
+                  vals=[[v[k] for v in side]for side in samples]
+                  assert all(len(a)==6 for a in vals)
+                  a,b=vals
+                  pct=[100*(1-y/x) for x,y in zip(a,b)]
+                  print('RESULT',mode,metric,'medians',*[round(statistics.median(v),3)for v in vals],'paired_pct_saved',round(statistics.median(pct),3),'wins',sum(v>0 for v in pct))
+          print('PASS 14 count frames and 14 ordered name outputs')
+          PY

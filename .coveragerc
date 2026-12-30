@@ -1,4 +1,0 @@
-[run]
-omit = 
-    */glycowork/glycowork/*.py
-    */__init__.py
